@@ -1,0 +1,200 @@
+---
+title: "用户记忆预测模型"
+publishedAt: "2025-02-01"
+summary: "基于LightGBM的用户记忆预测算法，评估用户阅读绘本后的记忆保留情况"
+image: ""
+---
+
+## 项目背景
+
+该项目旨在开发基于LightGBM的用户记忆预测模型，评估用户在阅读公司绘本产品后的记忆保留情况，为内容优化和个性化推荐提供数据支持。通过精准的记忆预测，帮助提升用户学习效果和产品粘性。
+
+## 技术架构
+
+- **机器学习框架**: Python, LightGBM
+- **数据规模**: 超过500万条用户交互记录
+- **特征工程**: 时间衰减因子、阅读频率、内容难度等多维特征
+- **性能优化**: 模型准确率提升20%
+
+## 核心算法
+
+### LightGBM模型设计
+
+```python
+import lightgbm as lgb
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score, roc_auc_score
+
+# 特征工程
+def create_features(df):
+    """创建用户记忆预测特征"""
+    features = df.copy()
+    
+    # 时间衰减因子
+    features['time_decay'] = np.exp(-0.1 * features['days_since_read'])
+    
+    # 阅读频率特征
+    features['read_frequency'] = features.groupby('user_id')['read_count'].transform('mean')
+    
+    # 内容难度特征
+    features['content_difficulty'] = features['word_count'] * features['complexity_score']
+    
+    # 用户学习能力
+    features['user_ability'] = features.groupby('user_id')['prev_memory_score'].transform('mean')
+    
+    return features
+
+# 模型训练
+def train_memory_model(X_train, y_train, X_val, y_val):
+    """训练LightGBM记忆预测模型"""
+    
+    # LightGBM参数配置
+    params = {
+        'objective': 'binary',
+        'metric': 'auc',
+        'boosting_type': 'gbdt',
+        'num_leaves': 31,
+        'learning_rate': 0.05,
+        'feature_fraction': 0.9,
+        'bagging_fraction': 0.8,
+        'bagging_freq': 5,
+        'verbose': 0
+    }
+    
+    # 创建数据集
+    train_data = lgb.Dataset(X_train, label=y_train)
+    val_data = lgb.Dataset(X_val, label=y_val, reference=train_data)
+    
+    # 训练模型
+    model = lgb.train(
+        params,
+        train_data,
+        valid_sets=[train_data, val_data],
+        num_boost_round=1000,
+        callbacks=[lgb.early_stopping(stopping_rounds=100)]
+    )
+    
+    return model
+```
+
+## 特征工程
+
+### 关键特征设计
+
+**时间衰减因子**
+   - 基于艾宾浩斯遗忘曲线
+   - 动态计算记忆衰减程度
+   - 考虑个体差异调整
+
+**阅读行为特征**
+   - 阅读频率和持续时间
+   - 重复阅读次数
+   - 阅读间隔模式
+
+**内容特征**
+   - 绘本难度等级
+   - 词汇复杂度
+   - 图文比例
+
+**用户特征**
+   - 历史记忆表现
+   - 学习能力评估
+   - 兴趣偏好匹配
+
+### 数据预处理流程
+
+```python
+def preprocess_data(raw_data):
+    """大规模数据预处理pipeline"""
+    
+    # 数据清洗
+    cleaned_data = raw_data.dropna(subset=['user_id', 'content_id', 'memory_score'])
+    
+    # 异常值检测和处理
+    Q1 = cleaned_data['memory_score'].quantile(0.25)
+    Q3 = cleaned_data['memory_score'].quantile(0.75)
+    IQR = Q3 - Q1
+    lower_bound = Q1 - 1.5 * IQR
+    upper_bound = Q3 + 1.5 * IQR
+    
+    cleaned_data = cleaned_data[
+        (cleaned_data['memory_score'] >= lower_bound) & 
+        (cleaned_data['memory_score'] <= upper_bound)
+    ]
+    
+    # 特征缩放
+    from sklearn.preprocessing import StandardScaler
+    scaler = StandardScaler()
+    numerical_features = ['read_time', 'word_count', 'complexity_score']
+    cleaned_data[numerical_features] = scaler.fit_transform(cleaned_data[numerical_features])
+    
+    return cleaned_data
+```
+
+## 模型优化
+
+### 超参数调优
+
+- **学习率调整**: 从0.1调整到0.05，提升模型稳定性
+- **树的深度优化**: 限制叶子节点数量，防止过拟合
+- **特征选择**: 基于SHAP值进行特征重要性排序
+- **交叉验证**: 5折交叉验证确保模型泛化能力
+
+### 性能指标
+
+```python
+def evaluate_model(model, X_test, y_test):
+    """模型性能评估"""
+    
+    # 预测
+    y_pred_proba = model.predict(X_test)
+    y_pred = (y_pred_proba > 0.5).astype(int)
+    
+    # 评估指标
+    accuracy = accuracy_score(y_test, y_pred)
+    auc_score = roc_auc_score(y_test, y_pred_proba)
+    
+    print(f"准确率: {accuracy:.4f}")
+    print(f"AUC分数: {auc_score:.4f}")
+    
+    # 特征重要性分析
+    import shap
+    explainer = shap.TreeExplainer(model)
+    shap_values = explainer.shap_values(X_test)
+    
+    return {
+        'accuracy': accuracy,
+        'auc': auc_score,
+        'shap_values': shap_values
+    }
+```
+
+## 项目成果
+
+### 性能指标
+- **数据处理规模**: 成功处理超过500万条用户交互记录
+- **模型准确率**: 相比基线模型提升20%
+- **预测精度**: AUC值达到0.85以上
+- **响应速度**: 单次预测耗时小于10ms
+
+### 业务价值
+- **个性化推荐**: 基于记忆预测结果优化内容推荐算法
+- **学习路径优化**: 为用户设计最优学习时间间隔
+- **产品改进**: 识别影响记忆效果的关键因素
+- **用户体验**: 显著提升用户学习效果和满意度
+
+## 技术创新点
+
+- **多维特征融合**: 创新性地结合时间、行为、内容、用户四个维度的特征
+- **动态衰减模型**: 基于认知科学理论设计的记忆衰减算法
+- **大规模数据处理**: 高效处理500万级别的用户行为数据
+- **实时预测系统**: 支持在线实时记忆预测和推荐
+
+## 未来发展
+
+- **深度学习集成**: 结合神经网络模型提升预测精度
+- **多模态数据**: 集成图像、音频等多模态学习数据
+- **强化学习**: 基于用户反馈的动态模型优化
+- **跨域迁移**: 扩展到其他教育场景的记忆预测

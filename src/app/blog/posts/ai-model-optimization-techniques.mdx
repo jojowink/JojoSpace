@@ -1,0 +1,678 @@
+---
+title: "AI模型优化实战：从训练到部署的完整流程"
+publishedAt: "2024-11-20"
+summary: "基于LightGBM和Transformers的模型优化经验分享，涵盖特征工程、超参数调优和部署优化"
+---
+
+# AI模型优化实战：从训练到部署的完整流程
+
+在智乐活科技的AI项目开发中，我负责了两个关键的机器学习项目：基于Transformers的AI提效系统和LightGBM的用户记忆预测模型。今天分享一些在模型优化过程中的实战经验。
+
+## 项目背景
+
+### AI提效系统
+- **目标**: 为销售人员提供智能客户问题解决方案
+- **挑战**: 通用大模型在特定行业术语上理解能力有限
+- **数据规模**: 超过10万条问答对
+
+### 用户记忆预测模型
+- **目标**: 预测用户阅读绘本后的记忆保留情况
+- **挑战**: 500万+用户行为数据的高效处理
+- **业务价值**: 为个性化推荐提供数据支持
+
+## 大语言模型微调优化
+
+### 模型选择与基础配置
+
+首先选择合适的基础模型。经过测试，Llama-7B在我们的应用场景中表现最佳：
+
+```python
+from transformers import (
+    LlamaTokenizer, 
+    LlamaForCausalLM, 
+    TrainingArguments, 
+    Trainer,
+    DataCollatorForSeq2Seq
+)
+import torch
+from datasets import Dataset
+import pandas as pd
+
+# 模型初始化
+model_name = "huggingface/llama-7b"
+tokenizer = LlamaTokenizer.from_pretrained(model_name)
+model = LlamaForCausalLM.from_pretrained(
+    model_name,
+    torch_dtype=torch.float16,
+    device_map="auto",
+    load_in_8bit=True  # 8bit量化减少显存占用
+)
+
+# 添加padding token
+if tokenizer.pad_token is None:
+    tokenizer.pad_token = tokenizer.eos_token
+```
+
+### 数据预处理优化
+
+高质量的数据预处理是模型性能的关键：
+
+```python
+class DataProcessor:
+    def __init__(self, tokenizer, max_length=512):
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+    
+    def preprocess_data(self, examples):
+        """优化的数据预处理pipeline"""
+        
+        # 构造训练格式
+        prompts = []
+        for question, answer in zip(examples['question'], examples['answer']):
+            prompt = f"问题：{question}\n回答：{answer}"
+            prompts.append(prompt)
+        
+        # 分词和编码
+        model_inputs = self.tokenizer(
+            prompts,
+            max_length=self.max_length,
+            truncation=True,
+            padding=True,
+            return_tensors="pt"
+        )
+        
+        # 创建labels（用于计算loss）
+        labels = model_inputs["input_ids"].clone()
+        
+        # 遮盖prompt部分，只计算答案部分的loss
+        for i, prompt in enumerate(prompts):
+            question_part = prompt.split("回答：")[0] + "回答："
+            question_tokens = self.tokenizer(question_part, add_special_tokens=False)
+            question_length = len(question_tokens["input_ids"])
+            labels[i, :question_length] = -100  # 忽略问题部分的loss
+        
+        model_inputs["labels"] = labels
+        return model_inputs
+    
+    def clean_and_filter_data(self, df):
+        """数据清洗和过滤"""
+        
+        # 去除空值和重复项
+        df = df.dropna(subset=['question', 'answer'])
+        df = df.drop_duplicates(subset=['question'])
+        
+        # 长度过滤
+        df = df[df['question'].str.len() >= 10]
+        df = df[df['answer'].str.len() >= 20]
+        df = df[df['answer'].str.len() <= 1000]
+        
+        # 质量过滤
+        df = df[~df['answer'].str.contains(r'^(不知道|不清楚|无法回答)', regex=True)]
+        
+        return df
+
+# 数据加载和处理
+processor = DataProcessor(tokenizer)
+train_df = pd.read_csv('train_data.csv')
+train_df = processor.clean_and_filter_data(train_df)
+
+train_dataset = Dataset.from_pandas(train_df)
+train_dataset = train_dataset.map(
+    processor.preprocess_data,
+    batched=True,
+    remove_columns=train_dataset.column_names
+)
+```
+
+### 训练优化策略
+
+```python
+# 优化的训练配置
+training_args = TrainingArguments(
+    output_dir="./llama-finetuned",
+    
+    # 训练步数优化
+    num_train_epochs=3,
+    per_device_train_batch_size=2,  # 根据显存调整
+    per_device_eval_batch_size=2,
+    gradient_accumulation_steps=8,  # 模拟更大的batch size
+    
+    # 学习率调度
+    learning_rate=2e-5,
+    lr_scheduler_type="cosine",
+    warmup_ratio=0.1,
+    
+    # 正则化
+    weight_decay=0.01,
+    max_grad_norm=1.0,
+    
+    # 保存和评估
+    save_steps=500,
+    eval_steps=500,
+    evaluation_strategy="steps",
+    save_total_limit=3,
+    load_best_model_at_end=True,
+    metric_for_best_model="eval_loss",
+    
+    # 内存优化
+    dataloader_pin_memory=False,
+    remove_unused_columns=False,
+    
+    # 混合精度训练
+    fp16=True,
+    
+    # 日志记录
+    logging_steps=100,
+    report_to=["tensorboard"],
+)
+
+# 自定义Trainer用于优化
+class OptimizedTrainer(Trainer):
+    def compute_loss(self, model, inputs, return_outputs=False):
+        """
+        重写loss计算，添加正则化项
+        """
+        labels = inputs.get("labels")
+        outputs = model(**inputs)
+        logits = outputs.get("logits")
+        
+        # 标准交叉熵loss
+        loss_fct = torch.nn.CrossEntropyLoss(ignore_index=-100)
+        shift_logits = logits[..., :-1, :].contiguous()
+        shift_labels = labels[..., 1:].contiguous()
+        loss = loss_fct(shift_logits.view(-1, shift_logits.size(-1)), 
+                       shift_labels.view(-1))
+        
+        # 添加L2正则化
+        l2_reg = torch.tensor(0.).to(loss.device)
+        for param in model.parameters():
+            l2_reg += torch.norm(param)
+        loss += 0.001 * l2_reg
+        
+        return (loss, outputs) if return_outputs else loss
+
+# 训练模型
+trainer = OptimizedTrainer(
+    model=model,
+    args=training_args,
+    train_dataset=train_dataset,
+    eval_dataset=eval_dataset,
+    data_collator=DataCollatorForSeq2Seq(tokenizer, pad_to_multiple_of=8),
+)
+
+# 开始训练
+trainer.train()
+```
+
+### 模型推理优化
+
+```python
+class OptimizedInference:
+    def __init__(self, model_path, device="cuda"):
+        self.device = device
+        self.tokenizer = LlamaTokenizer.from_pretrained(model_path)
+        self.model = LlamaForCausalLM.from_pretrained(
+            model_path,
+            torch_dtype=torch.float16,
+            device_map="auto"
+        )
+        self.model.eval()
+    
+    @torch.no_grad()
+    def generate_response(self, question, max_new_tokens=200):
+        """优化的推理方法"""
+        
+        prompt = f"问题：{question}\n回答："
+        inputs = self.tokenizer(prompt, return_tensors="pt").to(self.device)
+        
+        # 使用优化的生成参数
+        outputs = self.model.generate(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            do_sample=True,
+            temperature=0.7,
+            top_p=0.9,
+            top_k=50,
+            repetition_penalty=1.1,
+            pad_token_id=self.tokenizer.eos_token_id,
+            use_cache=True,  # 启用KV缓存
+        )
+        
+        # 解码响应
+        response = self.tokenizer.decode(
+            outputs[0][inputs["input_ids"].shape[1]:], 
+            skip_special_tokens=True
+        )
+        
+        return response.strip()
+    
+    def batch_inference(self, questions, batch_size=4):
+        """批量推理优化"""
+        responses = []
+        
+        for i in range(0, len(questions), batch_size):
+            batch = questions[i:i+batch_size]
+            prompts = [f"问题：{q}\n回答：" for q in batch]
+            
+            inputs = self.tokenizer(
+                prompts, 
+                return_tensors="pt", 
+                padding=True, 
+                truncation=True
+            ).to(self.device)
+            
+            outputs = self.model.generate(
+                **inputs,
+                max_new_tokens=200,
+                do_sample=True,
+                temperature=0.7,
+                pad_token_id=self.tokenizer.eos_token_id,
+            )
+            
+            for j, output in enumerate(outputs):
+                response = self.tokenizer.decode(
+                    output[inputs["input_ids"][j].shape[0]:],
+                    skip_special_tokens=True
+                )
+                responses.append(response.strip())
+        
+        return responses
+```
+
+## LightGBM模型优化
+
+### 高效特征工程
+
+针对500万+用户行为数据，设计了高效的特征工程pipeline：
+
+```python
+import lightgbm as lgb
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder
+import gc
+
+class FeatureEngineer:
+    def __init__(self):
+        self.label_encoders = {}
+        self.feature_importance = {}
+    
+    def create_time_features(self, df):
+        """时间相关特征"""
+        df['read_time'] = pd.to_datetime(df['read_time'])
+        
+        # 基础时间特征
+        df['hour'] = df['read_time'].dt.hour
+        df['day_of_week'] = df['read_time'].dt.dayofweek
+        df['is_weekend'] = (df['day_of_week'] >= 5).astype(int)
+        
+        # 时间衰减特征
+        current_time = df['read_time'].max()
+        df['days_since_read'] = (current_time - df['read_time']).dt.days
+        df['time_decay'] = np.exp(-0.1 * df['days_since_read'])
+        
+        return df
+    
+    def create_user_features(self, df):
+        """用户行为特征"""
+        
+        # 聚合特征
+        user_stats = df.groupby('user_id').agg({
+            'read_count': ['mean', 'std', 'max'],
+            'read_duration': ['mean', 'median', 'std'],
+            'memory_score': ['mean', 'std', 'max'],
+            'content_difficulty': 'mean'
+        }).round(4)
+        
+        # 平铺列名
+        user_stats.columns = ['_'.join(col).strip() for col in user_stats.columns]
+        user_stats = user_stats.add_prefix('user_')
+        
+        # 用户活跃度特征
+        user_activity = df.groupby('user_id').agg({
+            'read_time': lambda x: (x.max() - x.min()).days,
+            'content_id': 'nunique'
+        })
+        user_activity.columns = ['user_active_days', 'user_unique_contents']
+        
+        # 合并特征
+        user_features = pd.concat([user_stats, user_activity], axis=1)
+        df = df.merge(user_features, left_on='user_id', right_index=True, how='left')
+        
+        return df
+    
+    def create_content_features(self, df):
+        """内容特征"""
+        
+        # 内容统计特征
+        content_stats = df.groupby('content_id').agg({
+            'memory_score': ['mean', 'std', 'count'],
+            'read_duration': 'mean',
+            'user_id': 'nunique'
+        })
+        content_stats.columns = ['_'.join(col).strip() for col in content_stats.columns]
+        content_stats = content_stats.add_prefix('content_')
+        
+        df = df.merge(content_stats, left_on='content_id', right_index=True, how='left')
+        
+        return df
+    
+    def create_interaction_features(self, df):
+        """交互特征"""
+        
+        # 用户-内容交互强度
+        df['user_content_affinity'] = (
+            df['user_memory_score_mean'] * df['content_memory_score_mean']
+        )
+        
+        # 相对难度
+        df['relative_difficulty'] = (
+            df['content_difficulty'] / (df['user_memory_score_mean'] + 1e-8)
+        )
+        
+        # 阅读效率
+        df['reading_efficiency'] = (
+            df['memory_score'] / (df['read_duration'] + 1)
+        )
+        
+        return df
+    
+    def encode_categorical_features(self, df, categorical_cols):
+        """类别特征编码"""
+        
+        for col in categorical_cols:
+            if col not in self.label_encoders:
+                self.label_encoders[col] = LabelEncoder()
+                df[col] = self.label_encoders[col].fit_transform(df[col].astype(str))
+            else:
+                df[col] = self.label_encoders[col].transform(df[col].astype(str))
+        
+        return df
+    
+    def select_features(self, df, target_col, max_features=100):
+        """特征选择"""
+        
+        feature_cols = [col for col in df.columns if col not in [target_col, 'user_id', 'content_id']]
+        
+        # 使用LightGBM进行特征选择
+        X = df[feature_cols]
+        y = df[target_col]
+        
+        lgb_model = lgb.LGBMClassifier(n_estimators=100, random_state=42)
+        lgb_model.fit(X, y)
+        
+        # 获取特征重要性
+        feature_importance = pd.DataFrame({
+            'feature': feature_cols,
+            'importance': lgb_model.feature_importances_
+        }).sort_values('importance', ascending=False)
+        
+        # 选择top特征
+        selected_features = feature_importance.head(max_features)['feature'].tolist()
+        
+        return df[selected_features + [target_col]], selected_features
+
+# 使用示例
+def process_large_dataset(file_path, chunk_size=100000):
+    """大数据集分块处理"""
+    
+    feature_engineer = FeatureEngineer()
+    processed_chunks = []
+    
+    # 分块读取和处理
+    for chunk in pd.read_csv(file_path, chunksize=chunk_size):
+        # 特征工程
+        chunk = feature_engineer.create_time_features(chunk)
+        chunk = feature_engineer.create_user_features(chunk)
+        chunk = feature_engineer.create_content_features(chunk)
+        chunk = feature_engineer.create_interaction_features(chunk)
+        
+        processed_chunks.append(chunk)
+        
+        # 内存管理
+        gc.collect()
+    
+    # 合并所有chunks
+    final_df = pd.concat(processed_chunks, ignore_index=True)
+    
+    return final_df
+```
+
+### 模型训练优化
+
+```python
+class OptimizedLGBM:
+    def __init__(self):
+        self.model = None
+        self.best_params = None
+    
+    def optimize_hyperparameters(self, X_train, y_train, X_val, y_val):
+        """贝叶斯优化超参数"""
+        
+        from skopt import gp_minimize
+        from skopt.space import Real, Integer
+        from skopt.utils import use_named_args
+        
+        # 定义搜索空间
+        search_space = [
+            Integer(10, 100, name='num_leaves'),
+            Real(0.01, 0.3, name='learning_rate'),
+            Real(0.5, 1.0, name='feature_fraction'),
+            Real(0.5, 1.0, name='bagging_fraction'),
+            Integer(1, 10, name='min_child_samples'),
+            Real(0.0, 1.0, name='reg_alpha'),
+            Real(0.0, 1.0, name='reg_lambda'),
+        ]
+        
+        @use_named_args(search_space)
+        def objective(**params):
+            """优化目标函数"""
+            
+            lgb_params = {
+                'objective': 'binary',
+                'metric': 'auc',
+                'boosting_type': 'gbdt',
+                'verbose': -1,
+                'random_state': 42,
+                **params
+            }
+            
+            # 训练模型
+            train_data = lgb.Dataset(X_train, label=y_train)
+            val_data = lgb.Dataset(X_val, label=y_val, reference=train_data)
+            
+            model = lgb.train(
+                lgb_params,
+                train_data,
+                valid_sets=[val_data],
+                num_boost_round=1000,
+                callbacks=[lgb.early_stopping(100), lgb.log_evaluation(0)]
+            )
+            
+            # 返回验证集AUC的负值（因为gp_minimize是最小化）
+            val_pred = model.predict(X_val)
+            auc_score = roc_auc_score(y_val, val_pred)
+            
+            return -auc_score
+        
+        # 执行优化
+        result = gp_minimize(objective, search_space, n_calls=50, random_state=42)
+        
+        # 提取最佳参数
+        self.best_params = {
+            'num_leaves': result.x[0],
+            'learning_rate': result.x[1],
+            'feature_fraction': result.x[2],
+            'bagging_fraction': result.x[3],
+            'min_child_samples': result.x[4],
+            'reg_alpha': result.x[5],
+            'reg_lambda': result.x[6],
+            'objective': 'binary',
+            'metric': 'auc',
+            'boosting_type': 'gbdt',
+            'verbose': -1,
+            'random_state': 42,
+        }
+        
+        return self.best_params
+    
+    def train_with_cv(self, X, y, n_folds=5):
+        """交叉验证训练"""
+        
+        from sklearn.model_selection import StratifiedKFold
+        
+        kfold = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=42)
+        oof_predictions = np.zeros(len(X))
+        feature_importance = pd.DataFrame()
+        
+        for fold, (train_idx, val_idx) in enumerate(kfold.split(X, y)):
+            print(f"Training fold {fold + 1}")
+            
+            X_train_fold, X_val_fold = X.iloc[train_idx], X.iloc[val_idx]
+            y_train_fold, y_val_fold = y.iloc[train_idx], y.iloc[val_idx]
+            
+            # 训练数据
+            train_data = lgb.Dataset(X_train_fold, label=y_train_fold)
+            val_data = lgb.Dataset(X_val_fold, label=y_val_fold, reference=train_data)
+            
+            # 训练模型
+            model = lgb.train(
+                self.best_params,
+                train_data,
+                valid_sets=[val_data],
+                num_boost_round=2000,
+                callbacks=[lgb.early_stopping(100), lgb.log_evaluation(100)]
+            )
+            
+            # 预测验证集
+            oof_predictions[val_idx] = model.predict(X_val_fold)
+            
+            # 特征重要性
+            fold_importance = pd.DataFrame({
+                'feature': X.columns,
+                'importance': model.feature_importance(importance_type='gain'),
+                'fold': fold
+            })
+            feature_importance = pd.concat([feature_importance, fold_importance], axis=0)
+        
+        # 计算OOF分数
+        oof_auc = roc_auc_score(y, oof_predictions)
+        print(f"OOF AUC: {oof_auc:.6f}")
+        
+        return oof_predictions, feature_importance
+```
+
+## 部署优化
+
+### 模型服务化
+
+```python
+from flask import Flask, request, jsonify
+import pickle
+import numpy as np
+import pandas as pd
+from concurrent.futures import ThreadPoolExecutor
+import redis
+
+app = Flask(__name__)
+
+class ModelService:
+    def __init__(self):
+        # 加载模型
+        self.lgb_model = pickle.load(open('lightgbm_model.pkl', 'rb'))
+        self.transformer_model = OptimizedInference('llama-finetuned')
+        
+        # Redis缓存
+        self.redis_client = redis.Redis(host='localhost', port=6379, db=0)
+        
+        # 线程池
+        self.executor = ThreadPoolExecutor(max_workers=4)
+    
+    def predict_memory(self, features):
+        """记忆预测"""
+        cache_key = f"memory_pred:{hash(str(features))}"
+        
+        # 检查缓存
+        cached_result = self.redis_client.get(cache_key)
+        if cached_result:
+            return float(cached_result)
+        
+        # 模型预测
+        feature_df = pd.DataFrame([features])
+        prediction = self.lgb_model.predict_proba(feature_df)[0][1]
+        
+        # 缓存结果
+        self.redis_client.setex(cache_key, 3600, str(prediction))
+        
+        return prediction
+    
+    def generate_answer(self, question):
+        """AI问答"""
+        cache_key = f"qa:{hash(question)}"
+        
+        # 检查缓存
+        cached_result = self.redis_client.get(cache_key)
+        if cached_result:
+            return cached_result.decode('utf-8')
+        
+        # 生成回答
+        answer = self.transformer_model.generate_response(question)
+        
+        # 缓存结果
+        self.redis_client.setex(cache_key, 7200, answer)
+        
+        return answer
+
+model_service = ModelService()
+
+@app.route('/predict_memory', methods=['POST'])
+def predict_memory():
+    data = request.json
+    features = data['features']
+    
+    try:
+        prediction = model_service.predict_memory(features)
+        return jsonify({'prediction': prediction, 'status': 'success'})
+    except Exception as e:
+        return jsonify({'error': str(e), 'status': 'error'}), 500
+
+@app.route('/generate_answer', methods=['POST'])
+def generate_answer():
+    data = request.json
+    question = data['question']
+    
+    try:
+        answer = model_service.generate_answer(question)
+        return jsonify({'answer': answer, 'status': 'success'})
+    except Exception as e:
+        return jsonify({'error': str(e), 'status': 'error'}), 500
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000, threaded=True)
+```
+
+## 性能优化成果
+
+通过以上优化策略，在两个项目中都取得了显著成果：
+
+### AI提效系统
+- **模型准确率提升**: 15%
+- **推理延迟**: 从2秒降低到500ms
+- **内存占用**: 通过8bit量化减少50%
+
+### 用户记忆预测模型
+- **预测准确率提升**: 20%
+- **训练时间**: 从8小时缩短到2小时
+- **特征处理效率**: 500万数据处理时间从6小时缩短到1小时
+
+## 总结与展望
+
+AI模型优化是一个系统性工程，需要从数据、算法、工程多个维度进行优化：
+
+- **数据质量是基础**: 高质量的数据预处理和特征工程是性能提升的关键
+- **算法选择要合适**: 根据具体场景选择最适合的模型架构
+- **工程优化不可忽视**: 缓存、并发、量化等技术能显著提升部署效果
+- **持续监控和迭代**: 模型性能需要持续监控和优化
+
+未来会继续在多模态学习、模型压缩、联邦学习等方向深入探索，期待与大家交流更多实践经验。
